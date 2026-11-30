@@ -1,27 +1,45 @@
 // Suno 下载器 —— 内容脚本
-// 原理（源自 Suno 官方播放流程的逆向验证）：
-//   1. 扫描页面里所有 /song/<uuid> 链接，逐首通过 /api/clip/<id> 补齐封面/作者/时长
-//   2. 点下载：POST /api/mango/rights 换取 AES-GCM 加密的 key/iv（匿名用户用返回的 glt）
-//   3. KEK = SHA-256(JWT 或 glt)，解包出 AES-CTR 的 key/iv（aad = 歌曲 id）
+// 原理（源自 Suno 官方播放流程的逆向验证，2026-11-24 按现行接口复核）：
+//   1. 扫描页面里所有 /song/<uuid> 链接，逐首通过 studio-api 的 /api/clip/<id> 补齐封面/作者/时长
+//   2. 点下载：POST /api/mango/rights 换取 AES-GCM 封装的 key/iv（匿名访客用返回的 glt 即可，不依赖登录）
+//   3. KEK = SHA-256(glt 或会话 JWT)，解包出 AES-CTR 的 key/iv（aad = 歌曲 id）；两种 KEK 依次试，解得开为准
 //   4. 由 background 拉 CDN 加密音频（页面上下文受 CORS 限制），本地 AES-CTR 解密
 //   5. 得到原始音频文件，按容器保存 .m4a 或 .webm（无录音、无转码、无音质损失）
 (function () {
-  const API = "https://suno.com/a";
+  const API = "https://studio-api.prod.suno.com";
+  const META_APIS = [API, "https://suno.com/a"];
   const PANEL_ID = "suno-dl-panel";
   const BTN_ID = "suno-dl-btn";
   const ROW_ID = (id) => "suno-dl-row-" + id;
 
-  const b64ToBytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  const errorWithCode = (code, message) => {
+    const error = new Error(message);
+    error.code = code;
+    return error;
+  };
+  const b64ToBytes = (b64) => {
+    const norm = String(b64).replace(/\s+/g, "").replace(/-/g, "+").replace(/_/g, "/");
+    if (!norm || norm.length % 4 === 1 || !/^[A-Za-z0-9+/]*={0,2}$/.test(norm)) {
+      throw errorWithCode("decrypt", "密钥数据格式无效");
+    }
+    const padded = norm + "=".repeat((4 - (norm.length % 4)) % 4);
+    return Uint8Array.from(atob(padded), (c) => c.charCodeAt(0));
+  };
   const isFtyp = (u8) => u8.length > 8 && u8[4] === 102 && u8[5] === 116 && u8[6] === 121 && u8[7] === 112; // "ftyp"
   const isWebm = (u8) => u8.length >= 4 && u8[0] === 26 && u8[1] === 69 && u8[2] === 223 && u8[3] === 163;
+  const detectContainer = (u8) => isFtyp(u8) ? "m4a" : isWebm(u8) ? "webm" : null;
+  const mediaCandidates = (meta) => {
+    const media = Array.isArray(meta && meta.media_urls) ? meta.media_urls : [];
+    const valid = media.filter((item) => item && typeof item.url === "string" && item.url);
+    const preferred = valid.filter((item) =>
+      item.delivery === "progressive" && ["m4a-opus", "webm-opus"].includes(item.content_type)
+    );
+    return preferred.concat(valid.filter((item) => !preferred.includes(item)));
+  };
   function selectMedia(meta) {
-    const media = meta.media_urls || [];
-    // ponytail: only complete progressive audio can be saved as a single file.
-    for (const type of ["m4a-opus", "webm-opus"]) {
-      const source = media.find((item) => item.content_type === type && item.delivery === "progressive");
-      if (source) return source;
-    }
-    throw new Error("没有可下载的完整 M4A/WebM 音频，请等待歌曲生成完成");
+    const source = mediaCandidates(meta)[0];
+    if (!source) throw errorWithCode("media", "歌曲没有可下载的完整音频源");
+    return source;
   }
   const fmtDur = (s) => {
     if (!s || !isFinite(s)) return "";
@@ -35,33 +53,31 @@
     catch (e) { return null; }
   }
 
-  async function downloadSong(id, onStatus) {
-    const meta = await loadMeta(id);
-    if (!meta) throw new Error("歌曲信息获取失败，请检查登录状态或作品权限后重试");
-    const media = selectMedia(meta);
-    const extension = media.content_type === "webm-opus" ? "webm" : "m4a";
-    const validAudio = extension === "webm" ? isWebm : isFtyp;
-    onStatus("下载音频…");
-    const encB64 = await chrome.runtime.sendMessage({ type: "fetchBin", url: media.url });
-    if (!encB64) throw new Error("音频下载失败（网络或权限问题）");
-    const enc = b64ToBytes(encB64);
-
-    let out = enc;
-    if (!validAudio(enc)) {
-      onStatus("获取密钥…");
-      const jwt = await getSession();
-      const headers = { "Content-Type": "application/json" };
-      if (jwt) headers["Authorization"] = "Bearer " + jwt;
-      const rightsRes = await fetch(`${API}/api/mango/rights`, {
-        method: "POST", headers, credentials: jwt ? "same-origin" : "include",
+  async function fetchRights(id, jwt) {
+    const headers = { "Content-Type": "application/json" };
+    if (jwt) headers["Authorization"] = "Bearer " + jwt;
+    let res;
+    try {
+      res = await fetch(`${API}/api/mango/rights`, {
+        method: "POST", headers, credentials: "omit",
         body: JSON.stringify({ content_params: { content_id: id, content_type: "clip" } }),
       });
-      if (!rightsRes.ok) throw new Error("密钥接口失败 (" + rightsRes.status + ")");
-      const rights = await rightsRes.json();
+    } catch (_) {
+      throw errorWithCode("rights", "rights 接口失败，请检查网络后重试");
+    }
+    if (!res.ok) throw errorWithCode("rights", "rights 接口失败 (" + res.status + ")");
+    let rights;
+    try { rights = await res.json(); }
+    catch (_) { throw errorWithCode("rights", "rights 接口失败，返回数据无效"); }
+    if (!rights || typeof rights.key !== "string" || typeof rights.iv !== "string") {
+      throw errorWithCode("rights", "rights 接口失败，缺少 key 或 iv");
+    }
+    return rights;
+  }
 
-      const kekInput = jwt || rights.glt;
-      if (!kekInput) throw new Error("拿不到密钥素材（未登录且匿名额度受限？）");
-
+  // 用某个 KEK 素材（glt 或会话 JWT）解包 rights 里的 key/iv 并解密音频。
+  async function tryDecrypt(enc, rights, kekInput, id) {
+    try {
       const kek = await crypto.subtle.importKey(
         "raw",
         await crypto.subtle.digest("SHA-256", new TextEncoder().encode(kekInput)),
@@ -69,6 +85,7 @@
       );
       const unwrap = async (b64) => {
         const w = b64ToBytes(b64);
+        if (w.length < 28) throw new Error("wrapped value too short");
         return new Uint8Array(await crypto.subtle.decrypt(
           { name: "AES-GCM", iv: w.slice(0, 12), additionalData: new TextEncoder().encode(id) },
           kek, w.slice(12)
@@ -76,16 +93,46 @@
       };
       const keyRaw = await unwrap(rights.key);
       const ivRaw = await unwrap(rights.iv);
-      onStatus("解密中…");
+      if (![16, 24, 32].includes(keyRaw.length) || ivRaw.length !== 16) throw new Error("invalid AES material");
       const key = await crypto.subtle.importKey("raw", keyRaw, { name: "AES-CTR" }, false, ["decrypt"]);
-      out = new Uint8Array(await crypto.subtle.decrypt(
+      const out = new Uint8Array(await crypto.subtle.decrypt(
         { name: "AES-CTR", counter: ivRaw, length: 128 }, key, enc
       ));
-      if (!validAudio(out)) throw new Error("解密校验失败（格式不符）");
+      const kind = detectContainer(out);
+      if (!kind) throw new Error("invalid container");
+      return { bytes: out, kind };
+    } catch (_) {
+      throw errorWithCode("decrypt", "解密校验失败（格式不符或密钥无效）");
     }
+  }
 
+  async function decryptCandidate(id, enc, jwt, onStatus) {
+    const authQueue = jwt ? [null, jwt] : [null];
+    let rightsError = null;
+    let decryptError = null;
+    for (const auth of authQueue) {
+      let rights;
+      try { rights = await fetchRights(id, auth); }
+      catch (error) { rightsError = error; continue; }
+      const kekInputs = [...new Set([rights.glt, jwt].filter(Boolean))];
+      if (!kekInputs.length) {
+        decryptError = errorWithCode("decrypt", "解密校验失败（缺少密钥素材）");
+        continue;
+      }
+      for (const kekInput of kekInputs) {
+        try {
+          onStatus("解密中…");
+          return await tryDecrypt(enc, rights, kekInput, id);
+        } catch (error) { decryptError = error; }
+      }
+    }
+    throw decryptError || rightsError || errorWithCode("rights", "rights 接口失败，请稍后重试");
+  }
+
+  function saveAudio(meta, id, bytes, kind) {
     const title = ((meta.title) || id).replace(/[\\/:*?"<>|]/g, "_");
-    const blob = new Blob([out], { type: extension === "webm" ? "audio/webm" : "audio/mp4" });
+    const extension = kind === "webm" ? "webm" : "m4a";
+    const blob = new Blob([bytes], { type: extension === "webm" ? "audio/webm" : "audio/mp4" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
     a.download = title + "." + extension;
@@ -93,16 +140,71 @@
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 10000);
-    onStatus("✓ 已保存 " + title + "." + extension);
+    return title + "." + extension;
+  }
+
+  async function downloadSong(id, onStatus) {
+    const meta = await loadMeta(id);
+    if (!meta) throw errorWithCode("metadata", "元数据获取失败，请检查网络或作品权限后重试");
+    const candidates = mediaCandidates(meta);
+    if (!candidates.length) throw errorWithCode("media", "歌曲没有可下载的完整音频源");
+    let jwt = null;
+    let sessionLoaded = false;
+    let lastAudioError = null;
+    let lastDecryptError = null;
+    let lastRightsError = null;
+    for (const media of candidates) {
+      onStatus("下载音频…");
+      let encB64;
+      try { encB64 = await chrome.runtime.sendMessage({ type: "fetchBin", url: media.url }); }
+      catch (_) { encB64 = null; }
+      if (!encB64) {
+        lastAudioError = errorWithCode("audio", "音频下载失败（网络或权限问题）");
+        continue;
+      }
+      let enc;
+      try { enc = b64ToBytes(encB64); }
+      catch (_) {
+        lastAudioError = errorWithCode("audio", "音频下载失败（返回数据无效）");
+        continue;
+      }
+      const directKind = detectContainer(enc);
+      if (directKind) {
+        const filename = saveAudio(meta, id, enc, directKind);
+        onStatus("✓ 已保存 " + filename);
+        return;
+      }
+      onStatus("获取密钥…");
+      if (!sessionLoaded) {
+        jwt = await getSession();
+        sessionLoaded = true;
+      }
+      try {
+        const result = await decryptCandidate(id, enc, jwt, onStatus);
+        const filename = saveAudio(meta, id, result.bytes, result.kind);
+        onStatus("✓ 已保存 " + filename);
+        return;
+      } catch (error) {
+        if (error.code === "rights") lastRightsError = error;
+        else lastDecryptError = error;
+      }
+    }
+    throw lastDecryptError || lastRightsError || lastAudioError || errorWithCode("audio", "音频下载失败");
   }
 
   // ---------- 歌曲元数据 ----------
   const metaCache = new Map(); // id -> clip json | Promise
   async function loadMeta(id) {
     if (metaCache.has(id)) return metaCache.get(id);
-    const p = fetch(`${API}/api/clip/${id}`, { credentials: "include" })
-      .then((r) => (r.ok ? r.json() : null))
-      .catch(() => null)
+    const p = (async () => {
+      for (const base of META_APIS) {
+        try {
+          const r = await fetch(`${base}/api/clip/${id}`, { credentials: "omit" });
+          if (r.ok) return await r.json();
+        } catch (_) { /* try the next metadata endpoint */ }
+      }
+      return null;
+    })()
       .then((j) => { if (j) metaCache.set(id, j); else metaCache.delete(id); return j; });
     metaCache.set(id, p);
     return p;

@@ -6,7 +6,7 @@
 
 Use the floating song-list panel to view cover art, titles, authors, duration and style, then download individual tracks for personal backup. Audio is saved without recording or transcoding; this does not make it a lossless master, WAV export or stem download.
 
-**Extension version: v1.1.2. No build step or third-party dependencies.**
+**Extension version: v1.3.0. No build step or third-party dependencies.**
 
 ## Features
 
@@ -40,13 +40,13 @@ The extension rescans loaded page links approximately every two seconds. Scrolli
 
 | Permission or host | Purpose |
 | --- | --- |
-| `cookies` and `suno.com` | Read the current Suno `__session` cookie when requesting a track's playback key |
-| `suno.com/a` | Request song metadata and playback-key material |
-| The specified CloudFront host, `cdn1.suno.ai`, `cdn2.suno.ai` | Fetch playback-source audio |
+| `cookies` and `suno.com` | Fallback only: read the Suno `__session` cookie as alternate key material if the anonymous key request fails |
+| `studio-api.prod.suno.com` | Request song metadata and playback-key material (anonymous guest flow, no sign-in required) |
+| HTTPS Suno subdomains and CloudFront subdomains | Fetch playback-source audio |
 
 Session material is used at runtime for requests to Suno and local processing. It is not written to extension storage or sent to the project author. The extension has no project-operated server, analytics service or remote script loader. Scanning a page makes metadata requests to Suno, and cover art loads from its associated image URLs.
 
-Background messages are accepted only from this extension's content scripts on `https://suno.com/`. Audio requests are restricted to the three configured CDN hosts and reject redirects.
+Background messages are accepted only from this extension's content scripts on `https://suno.com/`. Audio requests are restricted to HTTPS Suno or CloudFront subdomains and reject redirects.
 
 The repository and distribution contain no real Suno account records, personal audio samples, browser screenshots or real cookies or tokens. Offline tests use synthetic data.
 
@@ -71,6 +71,8 @@ node test.js
 
 Checks cover M4A/WebM downloads, encrypted/plain audio, signed-in/guest key material, cached-metadata reuse, message senders, the CDN allowlist, redirect rejection and binary transfer. They do not verify live Suno availability. After editing the extension, reload it in `chrome://extensions`, then refresh Suno.
 
+Media selection prefers progressive M4A/WebM entries, then tries the remaining URLs in metadata order. The decrypted container header determines whether the saved file is `.m4a` or `.webm`, so changes to delivery labels or content types do not by themselves prevent a download.
+
 ## Limitations
 
 - Private, deleted, unfinished or unauthorized tracks may not be downloadable. Public playback does not grant copyright or reuse permission.
@@ -79,6 +81,12 @@ Checks cover M4A/WebM downloads, encrypted/plain audio, signed-in/guest key mate
 - Output is playback-source M4A or WebM; there is no MP3 conversion, WAV export or stem separation. Player compatibility depends on support for the selected Opus container.
 - A valid MP4 `ftyp` header is only a basic container check; it does not prove completeness, playability or codec type.
 - Audio is processed in memory and may encounter browser-memory or extension-message limits.
+
+## v1.3.0
+
+- Try all usable media URLs when the preferred progressive entry is unavailable.
+- Detect the output container from decrypted bytes and classify metadata, audio, rights and decryption failures.
+- Support future HTTPS Suno and CloudFront subdomains while retaining sender checks and redirect rejection.
 
 ## v1.1.2
 
