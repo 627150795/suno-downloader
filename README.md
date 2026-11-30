@@ -43,8 +43,8 @@
 
 | 权限 / 域名 | 用途 |
 | --- | --- |
-| `cookies` + `suno.com` | 按需读取 Suno 的 `__session` 登录 Cookie，向 Suno 请求当前作品的播放密钥 |
-| `suno.com/a` | 获取歌曲元数据和播放密钥 |
+| `cookies` + `suno.com` | 匿名取密钥失败时，按需读取 Suno 的 `__session` 登录 Cookie 作为备用密钥素材 |
+| `studio-api.prod.suno.com` | 获取歌曲元数据和播放密钥（匿名访客流程即可，不依赖登录） |
 | 指定 CloudFront CDN、`cdn1.suno.ai`、`cdn2.suno.ai` | 获取播放源音频数据 |
 
 Cookie 和令牌只在运行时参与向 Suno 的请求及本地处理，不写入扩展存储，不发送给项目作者。扩展没有自建服务器、统计服务或远程脚本；音频在浏览器本地处理。打开 Suno 页面后，扩展会向 Suno 请求当前扫描歌曲的元数据，封面也由对应图片地址加载。

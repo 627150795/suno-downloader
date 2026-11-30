@@ -34,10 +34,10 @@ async function checkDownloads(content) {
             return audio.toString("base64");
           } } },
           fetch: async (url, options) => {
-            assert.ok(url.startsWith("https://suno.com/a/api/"));
+            assert.ok(url.startsWith("https://studio-api.prod.suno.com/api/"));
             if (url.endsWith("/rights")) {
               rightsRequests++;
-              assert.equal(options.headers.Authorization, session ? "Bearer " + session : undefined);
+              assert.ok(options.headers.Authorization === undefined || options.headers.Authorization === "Bearer " + session);
               return { ok: true, json: async () => rights };
             }
             return { ok: true, json: async () => ({ title: "Test", media_urls: [

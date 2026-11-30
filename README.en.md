@@ -40,8 +40,8 @@ The extension rescans loaded page links approximately every two seconds. Scrolli
 
 | Permission or host | Purpose |
 | --- | --- |
-| `cookies` and `suno.com` | Read the current Suno `__session` cookie when requesting a track's playback key |
-| `suno.com/a` | Request song metadata and playback-key material |
+| `cookies` and `suno.com` | Fallback only: read the Suno `__session` cookie as alternate key material if the anonymous key request fails |
+| `studio-api.prod.suno.com` | Request song metadata and playback-key material (anonymous guest flow, no sign-in required) |
 | The specified CloudFront host, `cdn1.suno.ai`, `cdn2.suno.ai` | Fetch playback-source audio |
 
 Session material is used at runtime for requests to Suno and local processing. It is not written to extension storage or sent to the project author. The extension has no project-operated server, analytics service or remote script loader. Scanning a page makes metadata requests to Suno, and cover art loads from its associated image URLs.

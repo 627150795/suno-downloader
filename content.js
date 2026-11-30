@@ -1,17 +1,21 @@
 // Suno 下载器 —— 内容脚本
-// 原理（源自 Suno 官方播放流程的逆向验证）：
-//   1. 扫描页面里所有 /song/<uuid> 链接，逐首通过 /api/clip/<id> 补齐封面/作者/时长
-//   2. 点下载：POST /api/mango/rights 换取 AES-GCM 加密的 key/iv（匿名用户用返回的 glt）
-//   3. KEK = SHA-256(JWT 或 glt)，解包出 AES-CTR 的 key/iv（aad = 歌曲 id）
+// 原理（源自 Suno 官方播放流程的逆向验证，2026-11-24 按现行接口复核）：
+//   1. 扫描页面里所有 /song/<uuid> 链接，逐首通过 studio-api 的 /api/clip/<id> 补齐封面/作者/时长
+//   2. 点下载：POST /api/mango/rights 换取 AES-GCM 封装的 key/iv（匿名访客用返回的 glt 即可，不依赖登录）
+//   3. KEK = SHA-256(glt 或会话 JWT)，解包出 AES-CTR 的 key/iv（aad = 歌曲 id）；两种 KEK 依次试，解得开为准
 //   4. 由 background 拉 CDN 加密音频（页面上下文受 CORS 限制），本地 AES-CTR 解密
 //   5. 得到原始音频文件，按容器保存 .m4a 或 .webm（无录音、无转码、无音质损失）
 (function () {
-  const API = "https://suno.com/a";
+  const API = "https://studio-api.prod.suno.com";
   const PANEL_ID = "suno-dl-panel";
   const BTN_ID = "suno-dl-btn";
   const ROW_ID = (id) => "suno-dl-row-" + id;
 
-  const b64ToBytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  const b64ToBytes = (b64) => {
+    const norm = String(b64).replace(/-/g, "+").replace(/_/g, "/");
+    const padded = norm + "=".repeat((4 - (norm.length % 4)) % 4);
+    return Uint8Array.from(atob(padded), (c) => c.charCodeAt(0));
+  };
   const isFtyp = (u8) => u8.length > 8 && u8[4] === 102 && u8[5] === 116 && u8[6] === 121 && u8[7] === 112; // "ftyp"
   const isWebm = (u8) => u8.length >= 4 && u8[0] === 26 && u8[1] === 69 && u8[2] === 223 && u8[3] === 163;
   function selectMedia(meta) {
@@ -35,6 +39,41 @@
     catch (e) { return null; }
   }
 
+  async function fetchRights(id, jwt) {
+    const headers = { "Content-Type": "application/json" };
+    if (jwt) headers["Authorization"] = "Bearer " + jwt;
+    const res = await fetch(`${API}/api/mango/rights`, {
+      method: "POST", headers, credentials: "omit",
+      body: JSON.stringify({ content_params: { content_id: id, content_type: "clip" } }),
+    });
+    if (!res.ok) throw new Error("密钥接口失败 (" + res.status + ")");
+    return res.json();
+  }
+
+  // 用某个 KEK 素材（glt 或会话 JWT）解包 rights 里的 key/iv 并解密音频；解不开就抛错，交给调用方换下一种。
+  async function tryDecrypt(enc, rights, kekInput, id, validAudio) {
+    const kek = await crypto.subtle.importKey(
+      "raw",
+      await crypto.subtle.digest("SHA-256", new TextEncoder().encode(kekInput)),
+      { name: "AES-GCM" }, false, ["decrypt"]
+    );
+    const unwrap = async (b64) => {
+      const w = b64ToBytes(b64);
+      return new Uint8Array(await crypto.subtle.decrypt(
+        { name: "AES-GCM", iv: w.slice(0, 12), additionalData: new TextEncoder().encode(id) },
+        kek, w.slice(12)
+      ));
+    };
+    const keyRaw = await unwrap(rights.key);
+    const ivRaw = await unwrap(rights.iv);
+    const key = await crypto.subtle.importKey("raw", keyRaw, { name: "AES-CTR" }, false, ["decrypt"]);
+    const out = new Uint8Array(await crypto.subtle.decrypt(
+      { name: "AES-CTR", counter: ivRaw, length: 128 }, key, enc
+    ));
+    if (!validAudio(out)) throw new Error("解密校验失败（格式不符）");
+    return out;
+  }
+
   async function downloadSong(id, onStatus) {
     const meta = await loadMeta(id);
     if (!meta) throw new Error("歌曲信息获取失败，请检查登录状态或作品权限后重试");
@@ -50,38 +89,25 @@
     if (!validAudio(enc)) {
       onStatus("获取密钥…");
       const jwt = await getSession();
-      const headers = { "Content-Type": "application/json" };
-      if (jwt) headers["Authorization"] = "Bearer " + jwt;
-      const rightsRes = await fetch(`${API}/api/mango/rights`, {
-        method: "POST", headers, credentials: jwt ? "same-origin" : "include",
-        body: JSON.stringify({ content_params: { content_id: id, content_type: "clip" } }),
-      });
-      if (!rightsRes.ok) throw new Error("密钥接口失败 (" + rightsRes.status + ")");
-      const rights = await rightsRes.json();
-
-      const kekInput = jwt || rights.glt;
-      if (!kekInput) throw new Error("拿不到密钥素材（未登录且匿名额度受限？）");
-
-      const kek = await crypto.subtle.importKey(
-        "raw",
-        await crypto.subtle.digest("SHA-256", new TextEncoder().encode(kekInput)),
-        { name: "AES-GCM" }, false, ["decrypt"]
-      );
-      const unwrap = async (b64) => {
-        const w = b64ToBytes(b64);
-        return new Uint8Array(await crypto.subtle.decrypt(
-          { name: "AES-GCM", iv: w.slice(0, 12), additionalData: new TextEncoder().encode(id) },
-          kek, w.slice(12)
-        ));
-      };
-      const keyRaw = await unwrap(rights.key);
-      const ivRaw = await unwrap(rights.iv);
-      onStatus("解密中…");
-      const key = await crypto.subtle.importKey("raw", keyRaw, { name: "AES-CTR" }, false, ["decrypt"]);
-      out = new Uint8Array(await crypto.subtle.decrypt(
-        { name: "AES-CTR", counter: ivRaw, length: 128 }, key, enc
-      ));
-      if (!validAudio(out)) throw new Error("解密校验失败（格式不符）");
+      // 先按匿名访客流程取密钥（glt 解包，免登录实测可用），不行再带登录会话重试；
+      // 每份 rights 依次试 glt 与 JWT 两种 KEK，哪种解得开用哪种。
+      let lastErr = null;
+      const authQueue = jwt ? [null, jwt] : [null];
+      for (const auth of authQueue) {
+        let rights;
+        try { rights = await fetchRights(id, auth); }
+        catch (e) { lastErr = e; continue; }
+        for (const kekInput of [rights.glt, jwt].filter(Boolean)) {
+          try {
+            onStatus("解密中…");
+            out = await tryDecrypt(enc, rights, kekInput, id, validAudio);
+            lastErr = null;
+            break;
+          } catch (e) { lastErr = e; }
+        }
+        if (!lastErr) break;
+      }
+      if (lastErr) throw lastErr;
     }
 
     const title = ((meta.title) || id).replace(/[\\/:*?"<>|]/g, "_");
@@ -100,7 +126,7 @@
   const metaCache = new Map(); // id -> clip json | Promise
   async function loadMeta(id) {
     if (metaCache.has(id)) return metaCache.get(id);
-    const p = fetch(`${API}/api/clip/${id}`, { credentials: "include" })
+    const p = fetch(`${API}/api/clip/${id}`, { credentials: "omit" })
       .then((r) => (r.ok ? r.json() : null))
       .catch(() => null)
       .then((j) => { if (j) metaCache.set(id, j); else metaCache.delete(id); return j; });
